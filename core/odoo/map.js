@@ -109,11 +109,43 @@ export function leadTitle(d) {
   return (piece + " - " + customer).slice(0, 240);
 }
 
+/* The commission form's Consultation step is in person or virtual.
+   The inquiry payload is a flat object, like piece_name and budget.
+   Repaint may use any of these keys. crm.lead has no consultation
+   field, so the answer stays in the description with the other lines. */
+const CONSULTATION_KEYS = ["consultation_preference", "consultationPreference", "consultation_type", "consultationType", "consultation"];
+
+function consultationText(v) {
+  if (typeof v === "string") return text(v);
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      const s = consultationText(item);
+      if (s) return s;
+    }
+    return "";
+  }
+  if (v && typeof v === "object") return text(v.label) || text(v.value) || text(v.name) || text(v.type) || "";
+  return "";
+}
+
+export function consultationPreference(d) {
+  let raw = "";
+  for (const key of CONSULTATION_KEYS) {
+    raw = consultationText(d && d[key]);
+    if (raw) break;
+  }
+  if (!raw) return "";
+  const s = raw.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (/\bin person\b/.test(s) || s === "inperson") return "In person";
+  if (/\bvirtual\b/.test(s)) return "Virtual";
+  return raw;
+}
+
 export function inquiryDescription(d) {
   const rows = [
     ["Status", d.status], ["Kind", d.kind], ["Piece", d.piece_name], ["Piece type", d.piece_type],
     ["Reference", d.piece_reference], ["Piece URL", d.piece_url], ["Metal", d.metal], ["Stones", d.stones],
-    ["Consultation", d.consultation_type], ["Wanted by", d.wanted_by], ["Budget", d.budget], ["Timing", d.timing],
+    ["Consultation", consultationPreference(d)], ["Wanted by", d.wanted_by], ["Budget", d.budget], ["Timing", d.timing],
     ["Sizing", d.sizing], ["Location", locationText(d.location)], ["Contact preference", d.contact_preference],
     ["How they found us", d.how_they_found_us], ["Submitted", d.submitted_at], ["Message", d.message],
     ["Dashboard", d.dashboard_link], ["Client", d.client_id], ["Email", d.email], ["Phone", d.phone],

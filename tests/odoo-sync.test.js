@@ -9,7 +9,7 @@ import {
 } from "../core/odoo/feed.js";
 import { createOdooClient, retryWaitMs } from "../core/odoo/client.js";
 import { planEvent, recordKey } from "../core/odoo/plan.js";
-import { applyHouseEvent, inquiryMarker, leadTitle, memoHasTag, mergeComment, partnerRef, taggedMemo } from "../core/odoo/map.js";
+import { applyHouseEvent, consultationPreference, inquiryDescription, inquiryMarker, leadTitle, memoHasTag, mergeComment, partnerRef, taggedMemo } from "../core/odoo/map.js";
 import { ODOO_STORE, createSync, odooSyncFromEnv, readOdooConfig, runPass, storeId } from "../core/odoo/sync.js";
 
 const SECRET = "test-secret-key-test-secret-key-test";
@@ -379,6 +379,7 @@ test("clients, inquiries and payments map onto Odoo", async () => {
   assert.match(leadRow.description, /Looking for a crown/);
   assert.match(leadRow.description, /14k Yellow Gold/);
   assert.match(leadRow.description, /dash\.example\/inquiries/);
+  assert.equal(leadRow.description.includes("Consultation:"), false);
   assert.equal(odoo.calls.filter((c) => c.op === "action_set_won").length, 0);
 
   await applyHouseEvent(envelope("inquiry.updated", inquiry({ status: "converted" })), { odoo, cache, cfg, mappedId: lead.odoo_id });
@@ -615,7 +616,12 @@ test("a new website lead is routed on create, and an update does not reroute it"
     row.team_id = 3;
     row.source_id = 1;
     row.tag_ids = [[6, 0, [9]]];
-    await applyHouseEvent(envelope("inquiry.updated", inquiry({ inquiry_id: "rec_route", message: "Still looking" }), { event_id: "evt_route2" }), { odoo, cache, cfg, mappedId: created.odoo_id });
+    await applyHouseEvent(envelope("inquiry.updated", inquiry({ inquiry_id: "rec_route", message: "Still looking", consultationPreference: "virtual" }), { event_id: "evt_route2" }), { odoo, cache, cfg, mappedId: created.odoo_id });
+    assert.match(row.description, /Consultation: Virtual/);
+    const stonesAt = row.description.indexOf("Stones:");
+    const consultAt = row.description.indexOf("Consultation: Virtual");
+    const budgetAt = row.description.indexOf("Budget:");
+    assert.ok(stonesAt >= 0 && stonesAt < consultAt && consultAt < budgetAt);
     const writes = odoo.calls.filter((c) => c.op === "write" && c.model === "crm.lead");
     assert.ok(writes.length >= 1);
     for (const w of writes) {
@@ -688,4 +694,39 @@ test("Odoo false is empty, so a blank ref is filled and a comment does not start
   const leadRow = odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id);
   assert.equal(leadRow.phone, undefined);
   assert.equal(String(leadRow.description).includes("Phone: false"), false);
+});
+
+test("consultation preference is a description line, and a missing one is omitted", () => {
+  assert.equal(consultationPreference({}), "");
+  assert.equal(consultationPreference({ consultationPreference: false }), "");
+  assert.equal(consultationPreference({ consultation_preference: "" }), "");
+  assert.equal(consultationPreference({ consultationType: null }), "");
+  assert.equal(inquiryDescription(inquiry()).includes("Consultation:"), false);
+
+  const cases = [
+    [{ consultationPreference: "in_person" }, "In person"],
+    [{ consultation_preference: "in-person" }, "In person"],
+    [{ consultationType: "In person" }, "In person"],
+    [{ consultation_type: "virtual" }, "Virtual"],
+    [{ consultation: "Virtual consultation" }, "Virtual"],
+    [{ consultationPreference: { value: "in_person" } }, "In person"],
+    [{ consultationPreference: ["virtual"] }, "Virtual"],
+    [{ consultation_type: "Saturday morning" }, "Saturday morning"],
+  ];
+  for (const [extra, label] of cases) {
+    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", ...extra }));
+    assert.match(desc, new RegExp("Consultation: " + label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    const stonesAt = desc.indexOf("Stones:");
+    const consultAt = desc.indexOf("Consultation: " + label);
+    const budgetAt = desc.indexOf("Budget:");
+    assert.ok(stonesAt < consultAt && consultAt < budgetAt, label);
+  }
+
+  const odooReady = inquiryDescription(inquiry({ consultationPreference: "in_person" }));
+  assert.match(odooReady, /Piece: Custom Crown Pendant/);
+  assert.match(odooReady, /Metal: 14k Yellow Gold/);
+  assert.match(odooReady, /Stones: VVS Moissanite/);
+  assert.match(odooReady, /Consultation: In person/);
+  assert.match(odooReady, /Budget: \$3,000-\$5,000/);
+  assert.equal((odooReady.match(/Consultation:/g) || []).length, 1);
 });
