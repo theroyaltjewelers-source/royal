@@ -109,35 +109,13 @@ export function leadTitle(d) {
   return (piece + " - " + customer).slice(0, 240);
 }
 
-/* The commission form's Consultation step is in person or virtual.
-   The inquiry payload is a flat object, like piece_name and budget.
-   Repaint may use any of these keys. crm.lead has no consultation
-   field, so the answer stays in the description with the other lines. */
-const CONSULTATION_KEYS = ["consultation_preference", "consultationPreference", "consultation_type", "consultationType", "consultation"];
-
-function consultationText(v) {
-  if (typeof v === "string") return text(v);
-  if (Array.isArray(v)) {
-    for (const item of v) {
-      const s = consultationText(item);
-      if (s) return s;
-    }
-    return "";
-  }
-  if (v && typeof v === "object") return text(v.label) || text(v.value) || text(v.name) || text(v.type) || "";
-  return "";
-}
-
+/* Repaint stores the commission form's Consultation step on inquiry.consultation.
+   Live values are "In person", "Remote" and "No preference". Empty means
+   it was not chosen. The form can also send "Not chosen". crm.lead has no
+   consultation field, so the answer stays in the description. */
 export function consultationPreference(d) {
-  let raw = "";
-  for (const key of CONSULTATION_KEYS) {
-    raw = consultationText(d && d[key]);
-    if (raw) break;
-  }
-  if (!raw) return "";
-  const s = raw.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-  if (/\bin person\b/.test(s) || s === "inperson") return "In person";
-  if (/\bvirtual\b/.test(s)) return "Virtual";
+  const raw = text(d && d.consultation);
+  if (!raw || raw.toLowerCase() === "not chosen") return "";
   return raw;
 }
 

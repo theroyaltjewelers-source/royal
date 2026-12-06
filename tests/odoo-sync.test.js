@@ -616,10 +616,10 @@ test("a new website lead is routed on create, and an update does not reroute it"
     row.team_id = 3;
     row.source_id = 1;
     row.tag_ids = [[6, 0, [9]]];
-    await applyHouseEvent(envelope("inquiry.updated", inquiry({ inquiry_id: "rec_route", message: "Still looking", consultationPreference: "virtual" }), { event_id: "evt_route2" }), { odoo, cache, cfg, mappedId: created.odoo_id });
-    assert.match(row.description, /Consultation: Virtual/);
+    await applyHouseEvent(envelope("inquiry.updated", inquiry({ inquiry_id: "rec_route", message: "Still looking", consultation: "Remote" }), { event_id: "evt_route2" }), { odoo, cache, cfg, mappedId: created.odoo_id });
+    assert.match(row.description, /Consultation: Remote/);
     const stonesAt = row.description.indexOf("Stones:");
-    const consultAt = row.description.indexOf("Consultation: Virtual");
+    const consultAt = row.description.indexOf("Consultation: Remote");
     const budgetAt = row.description.indexOf("Budget:");
     assert.ok(stonesAt >= 0 && stonesAt < consultAt && consultAt < budgetAt);
     const writes = odoo.calls.filter((c) => c.op === "write" && c.model === "crm.lead");
@@ -696,33 +696,27 @@ test("Odoo false is empty, so a blank ref is filled and a comment does not start
   assert.equal(String(leadRow.description).includes("Phone: false"), false);
 });
 
-test("consultation preference is a description line, and a missing one is omitted", () => {
+test("consultation is a description line, and Not chosen or empty is omitted", () => {
   assert.equal(consultationPreference({}), "");
-  assert.equal(consultationPreference({ consultationPreference: false }), "");
-  assert.equal(consultationPreference({ consultation_preference: "" }), "");
-  assert.equal(consultationPreference({ consultationType: null }), "");
+  assert.equal(consultationPreference({ consultation: "" }), "");
+  assert.equal(consultationPreference({ consultation: false }), "");
+  assert.equal(consultationPreference({ consultation: "Not chosen" }), "");
+  assert.equal(consultationPreference({ consultation: "  not chosen  " }), "");
   assert.equal(inquiryDescription(inquiry()).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultation: "Not chosen" })).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultationPreference: "In person" })).includes("Consultation:"), false);
 
-  const cases = [
-    [{ consultationPreference: "in_person" }, "In person"],
-    [{ consultation_preference: "in-person" }, "In person"],
-    [{ consultationType: "In person" }, "In person"],
-    [{ consultation_type: "virtual" }, "Virtual"],
-    [{ consultation: "Virtual consultation" }, "Virtual"],
-    [{ consultationPreference: { value: "in_person" } }, "In person"],
-    [{ consultationPreference: ["virtual"] }, "Virtual"],
-    [{ consultation_type: "Saturday morning" }, "Saturday morning"],
-  ];
-  for (const [extra, label] of cases) {
-    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", ...extra }));
-    assert.match(desc, new RegExp("Consultation: " + label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  for (const value of ["In person", "Remote", "No preference"]) {
+    assert.equal(consultationPreference({ consultation: value }), value);
+    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", consultation: value }));
+    assert.ok(desc.includes("Consultation: " + value));
     const stonesAt = desc.indexOf("Stones:");
-    const consultAt = desc.indexOf("Consultation: " + label);
+    const consultAt = desc.indexOf("Consultation: " + value);
     const budgetAt = desc.indexOf("Budget:");
-    assert.ok(stonesAt < consultAt && consultAt < budgetAt, label);
+    assert.ok(stonesAt < consultAt && consultAt < budgetAt, value);
   }
 
-  const odooReady = inquiryDescription(inquiry({ consultationPreference: "in_person" }));
+  const odooReady = inquiryDescription(inquiry({ consultation: "In person" }));
   assert.match(odooReady, /Piece: Custom Crown Pendant/);
   assert.match(odooReady, /Metal: 14k Yellow Gold/);
   assert.match(odooReady, /Stones: VVS Moissanite/);
