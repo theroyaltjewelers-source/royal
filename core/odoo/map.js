@@ -8,8 +8,27 @@
 
 const ARCHIVED = { active_test: false };
 
+/* New website leads are created on team 4 (CUSTOM SALES & PRODUCTION),
+   source 17 and tag 12 (Repaint form). Create only: an existing lead is
+   never re-routed, and Odoo's default sales team is left as it is.
+   ODOO_LEAD_TEAM_ID, ODOO_LEAD_SOURCE_ID and ODOO_LEAD_TAG_ID override. */
+function positiveId(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+function leadCreateRouting() {
+  return {
+    team_id: positiveId(process.env.ODOO_LEAD_TEAM_ID, 4),
+    source_id: positiveId(process.env.ODOO_LEAD_SOURCE_ID, 17),
+    tag_ids: [[6, 0, [positiveId(process.env.ODOO_LEAD_TAG_ID, 12)]]],
+  };
+}
+
 function text(v) {
-  if (v == null) return "";
+  /* JSON-2 returns false for an empty char or text field, not null or "".
+     String(false) is "false", so an empty ref looked filled and RT: was
+     never written, and an empty comment was saved with a leading "false". */
+  if (v == null || v === false) return "";
   return String(v).trim();
 }
 function defined(obj) {
@@ -90,11 +109,21 @@ export function leadTitle(d) {
   return (piece + " - " + customer).slice(0, 240);
 }
 
+/* Repaint stores the commission form's Consultation step on inquiry.consultation.
+   Live values are "In person", "Remote" and "No preference". Empty means
+   it was not chosen. The form can also send "Not chosen". crm.lead has no
+   consultation field, so the answer stays in the description. */
+export function consultationPreference(d) {
+  const raw = text(d && d.consultation);
+  if (!raw || raw.toLowerCase() === "not chosen") return "";
+  return raw;
+}
+
 export function inquiryDescription(d) {
   const rows = [
     ["Status", d.status], ["Kind", d.kind], ["Piece", d.piece_name], ["Piece type", d.piece_type],
     ["Reference", d.piece_reference], ["Piece URL", d.piece_url], ["Metal", d.metal], ["Stones", d.stones],
-    ["Consultation", d.consultation_type], ["Wanted by", d.wanted_by], ["Budget", d.budget], ["Timing", d.timing],
+    ["Consultation", consultationPreference(d)], ["Wanted by", d.wanted_by], ["Budget", d.budget], ["Timing", d.timing],
     ["Sizing", d.sizing], ["Location", locationText(d.location)], ["Contact preference", d.contact_preference],
     ["How they found us", d.how_they_found_us], ["Submitted", d.submitted_at], ["Message", d.message],
     ["Dashboard", d.dashboard_link], ["Client", d.client_id], ["Email", d.email], ["Phone", d.phone],
@@ -270,7 +299,23 @@ async function findLead(odoo, inquiryId, mappedId) {
   return (rows || []).find((r) => text(r.description).includes(inquiryMarker(inquiryId))) || null;
 }
 
-async function upsertLead(odoo, data, mappedId, cache) {
+/* Routing is create-only and must not block the inquiry. If Odoo rejects
+   team, source or tag, one plain create follows. A write, a partner create,
+   or the stage update is not retried here. */
+async function createLead(odoo, vals, log) {
+  const routing = leadCreateRouting();
+  const plain = { ...vals, type: "lead" };
+  try {
+    return await odoo.create("crm.lead", { ...plain, ...routing });
+  } catch (e) {
+    const message = String((e && e.message) || e).slice(0, 300);
+    const warn = typeof log === "function" ? log : () => {};
+    warn("ROYAL: I could not route this lead (team_id " + routing.team_id + ", source_id " + routing.source_id + ", tag_ids " + JSON.stringify(routing.tag_ids) + "). Odoo said: " + message + ". I will create it without routing.");
+    return await odoo.create("crm.lead", plain);
+  }
+}
+
+async function upsertLead(odoo, data, mappedId, cache, log) {
   const inquiryId = text(data.inquiry_id);
   if (!inquiryId) throw new Error("The inquiry has no inquiry_id.");
   const partnerId = await findOrCreatePartner(odoo, {
@@ -287,7 +332,7 @@ async function upsertLead(odoo, data, mappedId, cache) {
   });
   let id = rowId(await findLead(odoo, inquiryId, mappedId));
   if (id) await odoo.write("crm.lead", [id], vals, ARCHIVED);
-  else id = await odoo.create("crm.lead", { ...vals, type: "lead" });
+  else id = await createLead(odoo, vals, log);
   await syncLeadState(odoo, id, data.status);
   return id;
 }
@@ -435,7 +480,7 @@ async function voidPayment(odoo, data, mappedId) {
   return id;
 }
 
-export async function applyHouseEvent(event, { odoo, cache, cfg, mappedId } = {}) {
+export async function applyHouseEvent(event, { odoo, cache, cfg, mappedId, log } = {}) {
   const data = (event && event.data) || {};
   const type = event.event_type;
   if (type === "client.created" || type === "client.updated") {
@@ -444,7 +489,7 @@ export async function applyHouseEvent(event, { odoo, cache, cfg, mappedId } = {}
     return { model: "res.partner", odoo_id: id };
   }
   if (type === "inquiry.created" || type === "inquiry.updated") {
-    const id = await upsertLead(odoo, data, mappedId, cache);
+    const id = await upsertLead(odoo, data, mappedId, cache, log);
     return { model: "crm.lead", odoo_id: id };
   }
   if (type === "payment.voided" || ((type === "payment.recorded" || type === "payment.updated") && data.status === "voided")) {

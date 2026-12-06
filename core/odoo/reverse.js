@@ -18,8 +18,20 @@ export const REVERSE_ID = "cursor";
 const OPEN = new Set(["new", "contacted", "quoting", "awaiting_reply"]);
 
 function text(v) {
-  if (v == null) return "";
+  /* JSON-2 returns false for an empty field. String(false) is "false",
+     which was sent to the House as a phone, and street plus street2
+     became the address "falsefalse". */
+  if (v == null || v === false) return "";
   return String(v).trim();
+}
+
+/* Shadows saved before that fix stored phone "false" and address
+   "falsefalse". Those are empty. A real value is left alone, including
+   archived "false", which is a different field. */
+function comparable(kind, key, value) {
+  const s = text(value);
+  if (kind === "contact" && (key === "phone" || key === "email" || key === "address") && (s === "false" || s === "falsefalse")) return "";
+  return s;
 }
 
 export function fingerprint(fields) {
@@ -219,11 +231,16 @@ export function decideFields(kind, projection, shadow, odooAt, { seed = false } 
   const fields = {};
   for (const [key, value] of Object.entries(projection)) {
     if (key === "stage") continue;
-    const current = value == null ? "" : String(value);
+    const current = comparable(kind, key, value);
+    /* Never send an empty phone or address. The House treats "" as a phone
+       and rejects it when that value is already on another client. An empty
+       street used to go out as "falsefalse". A number or street Odoo
+       actually holds is still sent. allow_duplicate is not used. */
+    if (kind === "contact" && (key === "phone" || key === "address") && !current) continue;
     const prev = shadow && shadow.fields && shadow.fields[key];
-    if (prev && prev.value === current) continue;
+    if (prev && comparable(kind, key, prev.value) === current) continue;
     const dash = shadow && shadow.dashboard && shadow.dashboard[key];
-    if (dash && dash.value !== current && !odooWins(odooAt, timeMs(dash.at))) continue;
+    if (dash && comparable(kind, key, dash.value) !== current && !odooWins(odooAt, timeMs(dash.at))) continue;
     fields[key] = current;
   }
   if (!Object.keys(fields).length) return { action: "skip", reason: shadow ? "dashboard-wins" : "unchanged", fields: {} };
@@ -246,9 +263,12 @@ function withVersion(body, version) {
 export function contactChange(row, fields, version) {
   const body = withVersion({ ref: "res.partner/" + row.id, type: "contact.update", house_id: houseIdFromRef(row.ref) }, version);
   if (fields.name != null) body.name = String(fields.name);
-  if (fields.email != null) body.email = String(fields.email);
-  if (fields.phone != null) body.phone = String(fields.phone);
-  if (fields.address != null) body.address = String(fields.address).slice(0, 500);
+  if (fields.email != null && text(fields.email) !== "false") body.email = text(fields.email);
+  if (fields.phone != null && text(fields.phone) && text(fields.phone) !== "false") body.phone = text(fields.phone);
+  if (fields.address != null) {
+    const address = text(fields.address).slice(0, 500);
+    if (address && address !== "false" && address !== "falsefalse") body.address = address;
+  }
   if (fields.archived != null) body.archived = fields.archived === true || fields.archived === "true";
   return body;
 }

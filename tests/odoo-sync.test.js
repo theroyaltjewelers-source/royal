@@ -9,7 +9,7 @@ import {
 } from "../core/odoo/feed.js";
 import { createOdooClient, retryWaitMs } from "../core/odoo/client.js";
 import { planEvent, recordKey } from "../core/odoo/plan.js";
-import { applyHouseEvent, inquiryMarker, leadTitle, memoHasTag, partnerRef, taggedMemo } from "../core/odoo/map.js";
+import { applyHouseEvent, consultationPreference, inquiryDescription, inquiryMarker, leadTitle, memoHasTag, mergeComment, partnerRef, taggedMemo } from "../core/odoo/map.js";
 import { ODOO_STORE, createSync, odooSyncFromEnv, readOdooConfig, runPass, storeId } from "../core/odoo/sync.js";
 
 const SECRET = "test-secret-key-test-secret-key-test";
@@ -127,6 +127,27 @@ function fakeOdoo() {
       return true;
     },
   };
+}
+
+/* Fail only crm.lead creates, so a partner create is not the error under test.
+   A routed create is one that carries team_id. */
+function withLeadCreates(odoo, { failRouting = 0, failPlain = 0 } = {}) {
+  const inner = odoo.create.bind(odoo);
+  odoo.create = async (model, vals) => {
+    if (model === "crm.lead" && Object.hasOwn(vals, "team_id")) {
+      if (failRouting > 0) {
+        failRouting -= 1;
+        odoo.calls.push({ op: "create", model, vals });
+        throw new Error("Odoo refused crm.lead.create: Invalid field team_id");
+      }
+    } else if (model === "crm.lead" && failPlain > 0) {
+      failPlain -= 1;
+      odoo.calls.push({ op: "create", model, vals });
+      throw new Error("Odoo refused crm.lead.create: down");
+    }
+    return inner(model, vals);
+  };
+  return odoo;
 }
 
 function scriptedFeed(pages) {
@@ -379,6 +400,7 @@ test("clients, inquiries and payments map onto Odoo", async () => {
   assert.match(leadRow.description, /Looking for a crown/);
   assert.match(leadRow.description, /14k Yellow Gold/);
   assert.match(leadRow.description, /dash\.example\/inquiries/);
+  assert.equal(leadRow.description.includes("Consultation:"), false);
   assert.equal(odoo.calls.filter((c) => c.op === "action_set_won").length, 0);
 
   await applyHouseEvent(envelope("inquiry.updated", inquiry({ status: "converted" })), { odoo, cache, cfg, mappedId: lead.odoo_id });
@@ -587,4 +609,204 @@ test("the sync routes need the owner or the run secret, and a member cannot use 
   assert.equal(health.status, 200);
   const command = await handler(new Request("https://royal.test/v1/command", { method: "POST", headers: { Authorization: "Bearer t-owner", "Content-Type": "application/json" }, body: JSON.stringify({ content: "What needs me?" }) }));
   assert.equal(command.status, 200);
+});
+
+test("a new website lead is routed on create, and an update does not reroute it", async () => {
+  const prev = {
+    ODOO_LEAD_TEAM_ID: process.env.ODOO_LEAD_TEAM_ID,
+    ODOO_LEAD_SOURCE_ID: process.env.ODOO_LEAD_SOURCE_ID,
+    ODOO_LEAD_TAG_ID: process.env.ODOO_LEAD_TAG_ID,
+  };
+  delete process.env.ODOO_LEAD_TEAM_ID;
+  delete process.env.ODOO_LEAD_SOURCE_ID;
+  delete process.env.ODOO_LEAD_TAG_ID;
+  try {
+    const odoo = fakeOdoo();
+    const cache = {};
+    const cfg = { journalId: null };
+    const created = await applyHouseEvent(envelope("inquiry.created", inquiry({ inquiry_id: "rec_route" }), { event_id: "evt_route" }), { odoo, cache, cfg });
+    const row = odoo.db["crm.lead"].find((r) => r.id === created.odoo_id);
+    assert.equal(row.team_id, 4);
+    assert.equal(row.source_id, 17);
+    assert.deepEqual(row.tag_ids, [[6, 0, [12]]]);
+    const create = odoo.calls.find((c) => c.op === "create" && c.model === "crm.lead");
+    assert.equal(create.vals.team_id, 4);
+    assert.equal(create.vals.source_id, 17);
+    assert.deepEqual(create.vals.tag_ids, [[6, 0, [12]]]);
+
+    row.team_id = 3;
+    row.source_id = 1;
+    row.tag_ids = [[6, 0, [9]]];
+    await applyHouseEvent(envelope("inquiry.updated", inquiry({ inquiry_id: "rec_route", message: "Still looking", consultation: "Remote" }), { event_id: "evt_route2" }), { odoo, cache, cfg, mappedId: created.odoo_id });
+    assert.match(row.description, /Consultation: Remote/);
+    const stonesAt = row.description.indexOf("Stones:");
+    const consultAt = row.description.indexOf("Consultation: Remote");
+    const budgetAt = row.description.indexOf("Budget:");
+    assert.ok(stonesAt >= 0 && stonesAt < consultAt && consultAt < budgetAt);
+    const writes = odoo.calls.filter((c) => c.op === "write" && c.model === "crm.lead");
+    assert.ok(writes.length >= 1);
+    for (const w of writes) {
+      assert.equal(Object.hasOwn(w.vals, "team_id"), false);
+      assert.equal(Object.hasOwn(w.vals, "source_id"), false);
+      assert.equal(Object.hasOwn(w.vals, "tag_ids"), false);
+    }
+    assert.equal(row.team_id, 3);
+    assert.equal(row.source_id, 1);
+    assert.deepEqual(row.tag_ids, [[6, 0, [9]]]);
+
+    process.env.ODOO_LEAD_TEAM_ID = "8";
+    process.env.ODOO_LEAD_SOURCE_ID = "19";
+    process.env.ODOO_LEAD_TAG_ID = "21";
+    const overridden = await applyHouseEvent(envelope("inquiry.created", inquiry({
+      inquiry_id: "rec_route_env", client_id: "rec_env", email: "env-lead@example.com", customer_name: "Env Lead",
+    }), { event_id: "evt_route_env" }), { odoo, cache: {}, cfg });
+    const envRow = odoo.db["crm.lead"].find((r) => r.id === overridden.odoo_id);
+    assert.equal(envRow.team_id, 8);
+    assert.equal(envRow.source_id, 19);
+    assert.deepEqual(envRow.tag_ids, [[6, 0, [21]]]);
+
+    process.env.ODOO_LEAD_TEAM_ID = "nope";
+    process.env.ODOO_LEAD_SOURCE_ID = "0";
+    process.env.ODOO_LEAD_TAG_ID = "";
+    const fallback = await applyHouseEvent(envelope("inquiry.created", inquiry({
+      inquiry_id: "rec_route_bad", client_id: "rec_bad", email: "bad-lead@example.com", customer_name: "Bad Lead",
+    }), { event_id: "evt_route_bad" }), { odoo, cache: {}, cfg });
+    const badRow = odoo.db["crm.lead"].find((r) => r.id === fallback.odoo_id);
+    assert.equal(badRow.team_id, 4);
+    assert.equal(badRow.source_id, 17);
+    assert.deepEqual(badRow.tag_ids, [[6, 0, [12]]]);
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value == null) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("Odoo false is empty, so a blank ref is filled and a comment does not start with false", async () => {
+  assert.match(mergeComment(false, "House record: RT:rec_nophone"), /^House record: RT:rec_nophone/);
+  assert.equal(mergeComment(false, "House record: RT:rec_nophone").includes("false"), false);
+
+  const odoo = fakeOdoo();
+  const cfg = { journalId: null };
+  odoo.db["res.partner"].push({
+    id: 50, active: true, name: "No Phone", email: "nophone@example.com",
+    phone: false, ref: false, comment: false, street: false, street2: false, customer_rank: 1,
+  });
+  await applyHouseEvent(envelope("client.updated", env({
+    client_id: "rec_nophone", name: "No Phone", email: "nophone@example.com", phone: "", address: "9 Oak St",
+  }), { event_id: "evt_nophone" }), { odoo, cache: {}, cfg });
+  const row = odoo.db["res.partner"].find((r) => r.id === 50);
+  assert.equal(row.ref, partnerRef("rec_nophone"));
+  assert.match(row.comment, /^House record: RT:rec_nophone/);
+  assert.equal(String(row.comment).includes("false"), false);
+  assert.equal(row.phone, false);
+  assert.equal(odoo.calls.some((c) => c.op === "write" && c.model === "res.partner" && c.vals && (c.vals.phone === "false" || c.vals.ref === "false")), false);
+
+  odoo.db["res.partner"].push({
+    id: 51, active: true, name: "Inquiry Match", email: "inqmatch@example.com",
+    phone: false, ref: false, comment: false, street: false, customer_rank: 1,
+  });
+  const lead = await applyHouseEvent(envelope("inquiry.created", inquiry({
+    inquiry_id: "rec_inq_ref", client_id: "rec_inqmatch", customer_name: "Inquiry Match",
+    email: "inqmatch@example.com", phone: false,
+  }), { event_id: "evt_inq_ref" }), { odoo, cache: {}, cfg });
+  assert.equal(odoo.db["res.partner"].find((r) => r.id === 51).ref, "RT:rec_inqmatch");
+  const leadRow = odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id);
+  assert.equal(leadRow.phone, undefined);
+  assert.equal(String(leadRow.description).includes("Phone: false"), false);
+});
+
+test("consultation is a description line, and Not chosen or empty is omitted", () => {
+  assert.equal(consultationPreference({}), "");
+  assert.equal(consultationPreference({ consultation: "" }), "");
+  assert.equal(consultationPreference({ consultation: false }), "");
+  assert.equal(consultationPreference({ consultation: "Not chosen" }), "");
+  assert.equal(consultationPreference({ consultation: "  not chosen  " }), "");
+  assert.equal(inquiryDescription(inquiry()).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultation: "Not chosen" })).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultationPreference: "In person" })).includes("Consultation:"), false);
+
+  for (const value of ["In person", "Remote", "No preference"]) {
+    assert.equal(consultationPreference({ consultation: value }), value);
+    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", consultation: value }));
+    assert.ok(desc.includes("Consultation: " + value));
+    const stonesAt = desc.indexOf("Stones:");
+    const consultAt = desc.indexOf("Consultation: " + value);
+    const budgetAt = desc.indexOf("Budget:");
+    assert.ok(stonesAt < consultAt && consultAt < budgetAt, value);
+  }
+
+  const odooReady = inquiryDescription(inquiry({ consultation: "In person" }));
+  assert.match(odooReady, /Piece: Custom Crown Pendant/);
+  assert.match(odooReady, /Metal: 14k Yellow Gold/);
+  assert.match(odooReady, /Stones: VVS Moissanite/);
+  assert.match(odooReady, /Consultation: In person/);
+  assert.match(odooReady, /Budget: \$3,000-\$5,000/);
+  assert.equal((odooReady.match(/Consultation:/g) || []).length, 1);
+});
+
+function leadCreates(odoo) {
+  return odoo.calls.filter((c) => c.op === "create" && c.model === "crm.lead");
+}
+
+test("a lead create with routing is called once when Odoo accepts it", async () => {
+  const odoo = withLeadCreates(fakeOdoo());
+  const logs = [];
+  const lead = await applyHouseEvent(envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_ok" }), { event_id: "evt_route_ok" }), { odoo, cache: {}, cfg: { journalId: null }, log: (line) => logs.push(line) });
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].vals.type, "lead");
+  assert.equal(creates[0].vals.team_id, odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id).team_id);
+  assert.ok(creates[0].vals.source_id);
+  assert.deepEqual(creates[0].vals.tag_ids[0][0], 6);
+  assert.equal(logs.length, 0);
+});
+
+test("a refused routing create is retried once without routing, and a warning is logged", async () => {
+  const odoo = withLeadCreates(fakeOdoo(), { failRouting: 1 });
+  const logs = [];
+  const lead = await applyHouseEvent(envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_fallback", email: "fallback-lead@example.com", client_id: "rec_fallback" }), { event_id: "evt_route_fallback" }), { odoo, cache: {}, cfg: { journalId: null }, log: (line) => logs.push(line) });
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 2);
+  assert.ok(creates[0].vals.team_id);
+  assert.ok(creates[0].vals.source_id);
+  assert.ok(creates[0].vals.tag_ids);
+  assert.equal(creates[1].vals.type, "lead");
+  assert.equal(Object.hasOwn(creates[1].vals, "team_id"), false);
+  assert.equal(Object.hasOwn(creates[1].vals, "source_id"), false);
+  assert.equal(Object.hasOwn(creates[1].vals, "tag_ids"), false);
+  const row = odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id);
+  assert.equal(row.team_id, undefined);
+  assert.equal(row.source_id, undefined);
+  assert.equal(row.tag_ids, undefined);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], new RegExp("team_id " + creates[0].vals.team_id));
+  assert.match(logs[0], new RegExp("source_id " + creates[0].vals.source_id));
+  assert.match(logs[0], /tag_ids/);
+  assert.match(logs[0], /Invalid field team_id/);
+  assert.match(logs[0], /without routing/);
+});
+
+test("when the plain lead create also fails, the event is held", async () => {
+  const odoo = withLeadCreates(fakeOdoo(), { failRouting: 1, failPlain: 1 });
+  const logs = [];
+  const store = new MemoryStore();
+  const feed = scriptedFeed([{ ok: true, events: [envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_hold", email: "hold-lead@example.com", client_id: "rec_hold" }), { event_id: "evt_route_hold" })], has_more: false }]);
+  const totals = await runPass({ feed, store, cfg: quiet, odoo, log: (line) => logs.push(line) });
+  assert.equal(totals.applied, 0);
+  assert.equal(totals.failed, 1);
+  assert.equal(feed.acks.every((a) => (a.delivered || []).includes("evt_route_hold") === false), true);
+  assert.equal(feed.acks.every((a) => (a.failed || []).length === 0), true);
+  const queued = await store.get(ODOO_STORE.retry, "evt_route_hold");
+  assert.equal(queued.data.status, "pending");
+  assert.equal(queued.data.event.event_id, "evt_route_hold");
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 2);
+  assert.ok(creates[0].vals.team_id);
+  assert.equal(Object.hasOwn(creates[1].vals, "team_id"), false);
+  assert.equal(odoo.db["crm.lead"].length, 0);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /Invalid field team_id/);
+  assert.match(queued.data.error, /down/);
 });
