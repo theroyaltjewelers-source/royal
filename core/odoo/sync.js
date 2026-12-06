@@ -169,7 +169,7 @@ export async function runPass({ feed, store, cfg, odoo, apply = applyHouseEvent,
     }
     try {
       const mapped = await store.get(ODOO_STORE.map, storeId(plan.key));
-      const result = await apply(event, { odoo, cache, cfg, mappedId: mapped && mapped.data ? mapped.data.odoo_id : null });
+      const result = await apply(event, { odoo, cache, cfg, log, mappedId: mapped && mapped.data ? mapped.data.odoo_id : null });
       await casUpdate(store, ODOO_STORE.map, storeId(plan.key), (cur) => ({
         version: Math.max(plan.version, cur && Number.isFinite(cur.version) ? cur.version : 0),
         model: result.model, odoo_id: result.odoo_id, at: now().toISOString(),

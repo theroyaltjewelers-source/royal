@@ -129,6 +129,27 @@ function fakeOdoo() {
   };
 }
 
+/* Fail only crm.lead creates, so a partner create is not the error under test.
+   A routed create is one that carries team_id. */
+function withLeadCreates(odoo, { failRouting = 0, failPlain = 0 } = {}) {
+  const inner = odoo.create.bind(odoo);
+  odoo.create = async (model, vals) => {
+    if (model === "crm.lead" && Object.hasOwn(vals, "team_id")) {
+      if (failRouting > 0) {
+        failRouting -= 1;
+        odoo.calls.push({ op: "create", model, vals });
+        throw new Error("Odoo refused crm.lead.create: Invalid field team_id");
+      }
+    } else if (model === "crm.lead" && failPlain > 0) {
+      failPlain -= 1;
+      odoo.calls.push({ op: "create", model, vals });
+      throw new Error("Odoo refused crm.lead.create: down");
+    }
+    return inner(model, vals);
+  };
+  return odoo;
+}
+
 function scriptedFeed(pages) {
   const acks = [];
   const gets = [];
@@ -723,4 +744,69 @@ test("consultation is a description line, and Not chosen or empty is omitted", (
   assert.match(odooReady, /Consultation: In person/);
   assert.match(odooReady, /Budget: \$3,000-\$5,000/);
   assert.equal((odooReady.match(/Consultation:/g) || []).length, 1);
+});
+
+function leadCreates(odoo) {
+  return odoo.calls.filter((c) => c.op === "create" && c.model === "crm.lead");
+}
+
+test("a lead create with routing is called once when Odoo accepts it", async () => {
+  const odoo = withLeadCreates(fakeOdoo());
+  const logs = [];
+  const lead = await applyHouseEvent(envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_ok" }), { event_id: "evt_route_ok" }), { odoo, cache: {}, cfg: { journalId: null }, log: (line) => logs.push(line) });
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].vals.type, "lead");
+  assert.equal(creates[0].vals.team_id, odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id).team_id);
+  assert.ok(creates[0].vals.source_id);
+  assert.deepEqual(creates[0].vals.tag_ids[0][0], 6);
+  assert.equal(logs.length, 0);
+});
+
+test("a refused routing create is retried once without routing, and a warning is logged", async () => {
+  const odoo = withLeadCreates(fakeOdoo(), { failRouting: 1 });
+  const logs = [];
+  const lead = await applyHouseEvent(envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_fallback", email: "fallback-lead@example.com", client_id: "rec_fallback" }), { event_id: "evt_route_fallback" }), { odoo, cache: {}, cfg: { journalId: null }, log: (line) => logs.push(line) });
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 2);
+  assert.ok(creates[0].vals.team_id);
+  assert.ok(creates[0].vals.source_id);
+  assert.ok(creates[0].vals.tag_ids);
+  assert.equal(creates[1].vals.type, "lead");
+  assert.equal(Object.hasOwn(creates[1].vals, "team_id"), false);
+  assert.equal(Object.hasOwn(creates[1].vals, "source_id"), false);
+  assert.equal(Object.hasOwn(creates[1].vals, "tag_ids"), false);
+  const row = odoo.db["crm.lead"].find((r) => r.id === lead.odoo_id);
+  assert.equal(row.team_id, undefined);
+  assert.equal(row.source_id, undefined);
+  assert.equal(row.tag_ids, undefined);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], new RegExp("team_id " + creates[0].vals.team_id));
+  assert.match(logs[0], new RegExp("source_id " + creates[0].vals.source_id));
+  assert.match(logs[0], /tag_ids/);
+  assert.match(logs[0], /Invalid field team_id/);
+  assert.match(logs[0], /without routing/);
+});
+
+test("when the plain lead create also fails, the event is held", async () => {
+  const odoo = withLeadCreates(fakeOdoo(), { failRouting: 1, failPlain: 1 });
+  const logs = [];
+  const store = new MemoryStore();
+  const feed = scriptedFeed([{ ok: true, events: [envelope("inquiry.created", inquiry({ inquiry_id: "rec_route_hold", email: "hold-lead@example.com", client_id: "rec_hold" }), { event_id: "evt_route_hold" })], has_more: false }]);
+  const totals = await runPass({ feed, store, cfg: quiet, odoo, log: (line) => logs.push(line) });
+  assert.equal(totals.applied, 0);
+  assert.equal(totals.failed, 1);
+  assert.equal(feed.acks.every((a) => (a.delivered || []).includes("evt_route_hold") === false), true);
+  assert.equal(feed.acks.every((a) => (a.failed || []).length === 0), true);
+  const queued = await store.get(ODOO_STORE.retry, "evt_route_hold");
+  assert.equal(queued.data.status, "pending");
+  assert.equal(queued.data.event.event_id, "evt_route_hold");
+  const creates = leadCreates(odoo);
+  assert.equal(creates.length, 2);
+  assert.ok(creates[0].vals.team_id);
+  assert.equal(Object.hasOwn(creates[1].vals, "team_id"), false);
+  assert.equal(odoo.db["crm.lead"].length, 0);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /Invalid field team_id/);
+  assert.match(queued.data.error, /down/);
 });
