@@ -109,12 +109,13 @@ export function leadTitle(d) {
   return (piece + " - " + customer).slice(0, 240);
 }
 
-/* Repaint stores the commission form's Consultation step on inquiry.consultation.
+/* The feed sends the commission form's Consultation answer as
+   data.consultation_type. Older payloads may still use consultation.
    Live values are "In person", "Remote" and "No preference". Empty means
    it was not chosen. The form can also send "Not chosen". crm.lead has no
    consultation field, so the answer stays in the description. */
 export function consultationPreference(d) {
-  const raw = text(d && d.consultation);
+  const raw = text(d && (d.consultation_type ?? d.consultation));
   if (!raw || raw.toLowerCase() === "not chosen") return "";
   return raw;
 }

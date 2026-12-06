@@ -720,16 +720,23 @@ test("Odoo false is empty, so a blank ref is filled and a comment does not start
 test("consultation is a description line, and Not chosen or empty is omitted", () => {
   assert.equal(consultationPreference({}), "");
   assert.equal(consultationPreference({ consultation: "" }), "");
+  assert.equal(consultationPreference({ consultation_type: "" }), "");
   assert.equal(consultationPreference({ consultation: false }), "");
+  assert.equal(consultationPreference({ consultation_type: false }), "");
   assert.equal(consultationPreference({ consultation: "Not chosen" }), "");
+  assert.equal(consultationPreference({ consultation_type: "Not chosen" }), "");
   assert.equal(consultationPreference({ consultation: "  not chosen  " }), "");
+  assert.equal(consultationPreference({ consultation_type: "  not chosen  " }), "");
   assert.equal(inquiryDescription(inquiry()).includes("Consultation:"), false);
   assert.equal(inquiryDescription(inquiry({ consultation: "Not chosen" })).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultation_type: "" })).includes("Consultation:"), false);
+  assert.equal(inquiryDescription(inquiry({ consultation_type: "Not chosen" })).includes("Consultation:"), false);
   assert.equal(inquiryDescription(inquiry({ consultationPreference: "In person" })).includes("Consultation:"), false);
 
   for (const value of ["In person", "Remote", "No preference"]) {
     assert.equal(consultationPreference({ consultation: value }), value);
-    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", consultation: value }));
+    assert.equal(consultationPreference({ consultation_type: value }), value);
+    const desc = inquiryDescription(inquiry({ inquiry_id: "rec_consult", consultation_type: value }));
     assert.ok(desc.includes("Consultation: " + value));
     const stonesAt = desc.indexOf("Stones:");
     const consultAt = desc.indexOf("Consultation: " + value);
@@ -737,7 +744,10 @@ test("consultation is a description line, and Not chosen or empty is omitted", (
     assert.ok(stonesAt < consultAt && consultAt < budgetAt, value);
   }
 
-  const odooReady = inquiryDescription(inquiry({ consultation: "In person" }));
+  assert.equal(consultationPreference({ consultation_type: "", consultation: "In person" }), "");
+  assert.equal(consultationPreference({ consultation_type: "Remote", consultation: "In person" }), "Remote");
+
+  const odooReady = inquiryDescription(inquiry({ consultation_type: "In person" }));
   assert.match(odooReady, /Piece: Custom Crown Pendant/);
   assert.match(odooReady, /Metal: 14k Yellow Gold/);
   assert.match(odooReady, /Stones: VVS Moissanite/);
