@@ -8,8 +8,27 @@
 
 const ARCHIVED = { active_test: false };
 
+/* New website leads are created on team 4 (CUSTOM SALES & PRODUCTION),
+   source 17 and tag 12 (Repaint form). Create only: an existing lead is
+   never re-routed, and Odoo's default sales team is left as it is.
+   ODOO_LEAD_TEAM_ID, ODOO_LEAD_SOURCE_ID and ODOO_LEAD_TAG_ID override. */
+function positiveId(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+function leadCreateRouting() {
+  return {
+    team_id: positiveId(process.env.ODOO_LEAD_TEAM_ID, 4),
+    source_id: positiveId(process.env.ODOO_LEAD_SOURCE_ID, 17),
+    tag_ids: [[6, 0, [positiveId(process.env.ODOO_LEAD_TAG_ID, 12)]]],
+  };
+}
+
 function text(v) {
-  if (v == null) return "";
+  /* JSON-2 returns false for an empty char or text field, not null or "".
+     String(false) is "false", so an empty ref looked filled and RT: was
+     never written, and an empty comment was saved with a leading "false". */
+  if (v == null || v === false) return "";
   return String(v).trim();
 }
 function defined(obj) {
@@ -287,7 +306,7 @@ async function upsertLead(odoo, data, mappedId, cache) {
   });
   let id = rowId(await findLead(odoo, inquiryId, mappedId));
   if (id) await odoo.write("crm.lead", [id], vals, ARCHIVED);
-  else id = await odoo.create("crm.lead", { ...vals, type: "lead" });
+  else id = await odoo.create("crm.lead", { ...vals, type: "lead", ...leadCreateRouting() });
   await syncLeadState(odoo, id, data.status);
   return id;
 }

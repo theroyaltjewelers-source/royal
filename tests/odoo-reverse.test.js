@@ -5,8 +5,8 @@ import { planEvent } from "../core/odoo/plan.js";
 import { runPass } from "../core/odoo/sync.js";
 import { pushChanges, readChangeResults, toBatchPayload } from "../core/odoo/changes.js";
 import {
-  REVERSE_ID, REVERSE_KIND, contactChange, decideFields, fingerprint, houseIdFromMemo, inquiryChange, inquiryStatusFromLead,
-  looksShopify, noteForwardWrite, paymentChange, paymentMethodFromOdoo, runReverse, sinceDomain,
+  REVERSE_ID, REVERSE_KIND, contactChange, contactProjection, decideFields, fingerprint, houseIdFromMemo, houseIdFromRef, inquiryChange, inquiryStatusFromLead,
+  looksShopify, noteForwardWrite, paymentChange, paymentMethodFromOdoo, paymentProjection, runReverse, sinceDomain,
 } from "../core/odoo/reverse.js";
 
 /* Odoo reads a domain as one flat prefix list. '&' and '|' take two
@@ -264,6 +264,98 @@ test("a new Odoo payment is created once, then the same id is not sent again", a
   const second = await runReverse({ odoo, store, post, now: () => new Date("2026-11-15T20:05:00Z") });
   assert.equal(second.sent, 0);
   assert.equal(bodies.length, 1, "the Odoo payment id is not created twice");
+});
+
+test("Odoo false is not sent as a phone, and an empty phone is omitted", async () => {
+  const empty = contactProjection({ name: "Partner 819", email: false, phone: false, street: false, street2: false, active: true });
+  assert.equal(empty.phone, "");
+  assert.equal(empty.email, "");
+  assert.equal(empty.address, "");
+  assert.equal(empty.address.includes("false"), false);
+  const streetOnly = contactProjection({ name: "Ada", email: "ada@example.com", phone: "+1 555 0100", street: "12 Main", street2: false, active: true });
+  assert.equal(streetOnly.phone, "+1 555 0100");
+  assert.equal(streetOnly.address, "12 Main");
+  assert.equal(houseIdFromRef(false), "");
+  const pay = paymentProjection({ amount: 10, date: "2026-11-15", memo: false, state: "posted", currency_id: false }, { ref: false, email: false });
+  assert.equal(pay.memo, "");
+  assert.equal(pay.email, "");
+  assert.equal(pay.client_id, "");
+  assert.equal(pay.currency, "USD");
+
+  const blanked = contactChange({ id: 819, ref: "RT:rec_819" }, { name: "Partner 819", phone: false, email: "false", address: "falsefalse" }, 3);
+  assert.equal(blanked.name, "Partner 819");
+  assert.equal(blanked.phone, undefined);
+  assert.equal(blanked.email, undefined);
+  assert.equal(blanked.address, undefined);
+  assert.equal("allow_duplicate" in blanked, false);
+  assert.equal(contactChange({ id: 819, ref: "RT:rec_819" }, { phone: "", address: "" }, 3).phone, undefined);
+  assert.equal(contactChange({ id: 819, ref: "RT:rec_819" }, { phone: "+1 555 0199", address: "9 Oak" }, 3).phone, "+1 555 0199");
+  assert.equal(contactChange({ id: 866, ref: "RT:rec_866" }, { phone: "+1 555 0199", address: "9 Oak" }, 3).address, "9 Oak");
+
+  const at = "2026-11-15T18:00:00Z";
+  const projection = contactProjection({ name: "Partner 819", email: "p819@example.com", phone: false, street: false, street2: false, active: true });
+  const fields = {};
+  const dashboard = {};
+  for (const [key, value] of Object.entries(projection)) {
+    fields[key] = { value, at };
+    dashboard[key] = { value, at };
+  }
+  fields.phone = { value: "false", at };
+  fields.address = { value: "falsefalse", at };
+  dashboard.phone = { value: "+1 555 0100", at };
+  dashboard.address = { value: "12 Main", at };
+  const shadow = { fingerprint: "stale-false-phone", fields, dashboard };
+  const newer = Date.parse("2026-11-15T19:00:00Z");
+  const held = decideFields("contact", projection, shadow, newer);
+  assert.equal(held.action, "skip");
+  assert.equal(held.fields.phone, undefined);
+  assert.equal(held.fields.address, undefined);
+
+  const renamed = decideFields("contact", { ...projection, name: "Partner 819b" }, shadow, newer);
+  assert.equal(renamed.action, "send");
+  assert.equal(renamed.fields.name, "Partner 819b");
+  assert.equal(renamed.fields.phone, undefined);
+  assert.equal(renamed.fields.address, undefined);
+  assert.equal("allow_duplicate" in renamed, false);
+
+  const real = decideFields("contact", { ...projection, phone: "+1 555 0199", address: "9 Oak" }, shadow, newer);
+  assert.equal(real.action, "send");
+  assert.equal(real.fields.phone, "+1 555 0199");
+  assert.equal(real.fields.address, "9 Oak");
+
+  const store = new MemoryStore();
+  await seeded(store);
+  await noteForwardWrite(store, {
+    event_id: "evt_819", event_type: "client.updated", occurred_at: at, record_version: 4,
+    data: { client_id: "rec_819", name: "Partner 819", email: "p819@example.com", phone: "", address: "", archived: false },
+  }, 819, () => new Date(at));
+  const row = { id: 819, name: "Partner 819", email: "p819@example.com", phone: false, street: false, street2: false, ref: "RT:rec_819", active: true, write_date: "2026-11-15 19:00:00" };
+  const odoo = odooWith({ "res.partner": [row] });
+  const bodies = [];
+  const post = async (body) => {
+    bodies.push(body);
+    assert.equal(JSON.stringify(body).includes("allow_duplicate"), false);
+    return { status: 200, json: { ok: true, results: body.changes.map((change) => ({ ref: change.ref, type: change.type, ok: true, status: "applied", house_id: change.house_id, version: 5, event_id: "evt_5", event_origin: "odoo", code: "", error: "" })) } };
+  };
+  const first = await runReverse({ odoo, store, post, now: () => new Date("2026-11-15T20:00:00Z") });
+  assert.equal(first.sent, 0);
+  assert.equal(first.failed, 0);
+  assert.equal(bodies.length, 0);
+  row.name = "Partner 819b";
+  row.write_date = "2026-11-15 21:00:00";
+  const second = await runReverse({ odoo, store, post, now: () => new Date("2026-11-15T22:00:00Z") });
+  assert.equal(second.sent, 1);
+  assert.equal(bodies[0].changes[0].name, "Partner 819b");
+  assert.equal(bodies[0].changes[0].phone, undefined);
+  assert.equal(bodies[0].changes[0].address, undefined);
+  assert.equal(JSON.stringify(bodies[0]).includes("false"), false);
+  row.phone = "+1 555 0177";
+  row.street = "9 Oak";
+  row.write_date = "2026-11-15 22:00:00";
+  const third = await runReverse({ odoo, store, post, now: () => new Date("2026-11-15T23:00:00Z") });
+  assert.equal(third.sent, 1);
+  assert.equal(bodies[1].changes[0].phone, "+1 555 0177");
+  assert.equal(bodies[1].changes[0].address, "9 Oak");
 });
 
 test("a version conflict applies the feed and then resends with the new if_version", async () => {
